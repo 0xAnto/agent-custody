@@ -24,7 +24,7 @@ import { upstreamEvidenceOf } from "./upstream.ts";
 import { RestRequestRefused, restUpstream, type UpstreamClient } from "./rest.ts";
 import { a2aUpstream } from "./a2a.ts";
 import { captureKeyFrom, effectiveRule } from "./capture.ts";
-import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, type PolicyDecision } from "./policy.ts";
+import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, redactFields, resultInput, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
 import type { ApprovalRecord, AuthorizationBundle, AuthorizationPredicate, FactRecord, OperationEvidence, RateEvidence, ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
@@ -354,6 +354,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   const issuedBy = { kind: "gateway" as const, keyid: issuer.keyid, version: GATEWAY_VERSION, ...(cfg.strict ? { strict: true } : {}) };
   const precommit = new Set(cfg.precommit);
   const operationRule = (tool: string) => cfg.operations?.tools.find((rule) => rule.tool === tool);
+  const resultRule = (tool: string) => (cfg.resultPolicy && Object.hasOwn(cfg.resultPolicy, tool) ? cfg.resultPolicy[tool] : undefined);
   const consequential = (tool: string) => !!cfg.strict || !!operationRule(tool) || precommit.has("*") || precommit.has(tool);
   // A fact lookup runs before the policy can decide, because the policy decides on it. It is therefore a read the
   // gateway makes on the agent's request, never a consequential call: a fact tool named in precommit is a config error.
@@ -417,6 +418,9 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       }
     }
     for (const name of Object.keys(cfg.rateLimits?.tools ?? {})) if (name !== "*" && !owner.has(name)) throw new Error(`rateLimits.tools names "${name}", which no upstream offers, so its limit would limit nothing`);
+    // a name no upstream offers protects nothing: the tool it was meant for would answer with no decision on its result
+    const unoffered = Object.keys(cfg.resultPolicy ?? {}).filter((tool) => !owner.has(tool));
+    if (unoffered.length) throw new Error(`resultPolicy names ${unoffered.map((t) => `"${t}"`).join(", ")}, which no upstream offers`);
   } catch (e) {
     // an upstream that was started stays running unless it is closed here: a failed or cancelled start leaves nothing behind
     for (const c of upstreams.values()) await c.close().catch(() => {});
@@ -816,7 +820,6 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
             const evidence = upstreamEvidenceOf(result);
             forwarded = result;
             execution = { status: result.isError ? "failed" : "executed", result, resultDigest: digestOf(result), provenance: "observed", ...(evidence ? { upstream: evidence } : {}) };
-            noteServedFacts(result);
             if (operation) operation = operations!.update(operation.id, { status: outcome(operation, result), result });
           }
         } catch (e) {
@@ -832,6 +835,78 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       } else {
         execution = { status: "denied", reason: [...policy.reasons, ...policy.errors].join("; ") || "no permit policy matched", provenance: "observed" };
       }
+
+      // The decision on the result, for a tool the config names: the same policy decides again, for every agent of the
+      // chain, with the upstream's answer in the context, before the agent gets any of it. A deny withholds the result,
+      // or, with redact, delivers it without those fields once the policy allows what is left.
+      let resultPolicy: ReceiptPredicate["resultPolicy"];
+      /** what the agent gets in place of the upstream's answer */
+      let answer: CallToolResult | undefined;
+      let withheldBecause: string | undefined;
+      const onResult = resultRule(tool);
+      if (onResult && forwarded) {
+        const upstreamAnswer = forwarded;
+        const denied = (e: unknown): PolicyDecision => ({ decision: "deny", reasons: [], errors: [String(e instanceof Error ? e.message : e)], policyDigest: pDigest });
+        const decideOn = async (result: { isError: boolean; value: unknown }): Promise<PolicyDecision> => {
+          try {
+            // the call's context, the same counts included, so that a rule on the call reads the same on the result
+            const context = { args, facts: Object.fromEntries(Object.entries(facts).map(([k, f]) => [k, f.value])), grant: { principal: delegation.principal, scopes: delegation.scopes, chain: chainAgents }, ...(rate ? { rate: rate.counts } : {}), result };
+            const decisions: PolicyDecision[] = [];
+            for (const agentId of chainAgents) {
+              const request = { agentId, tool, context };
+              decisions.push(opaServer ? await opaServer.decide(request) : regoPolicy ? evaluateRego(regoPolicy, pDigest, request) : evaluate(policyText, request));
+            }
+            return chainDecision(chainAgents, decisions);
+          } catch (e) {
+            return denied(e);
+          }
+        };
+        let decision: PolicyDecision;
+        let outcome: "delivered" | "withheld" | "redacted" = "withheld";
+        let redaction: NonNullable<ReceiptPredicate["resultPolicy"]>["redaction"];
+        // an answer the policy cannot read, or a step that throws, is a deny
+        try {
+          const read = resultInput(upstreamAnswer);
+          decision = "error" in read ? denied(read.error) : await decideOn(read);
+          if (!("error" in read) && cfg.mode !== "observe") {
+            // what the policy read and nothing else: the text, the structured content, and the error flag, never the upstream's _meta
+            const first = Array.isArray(upstreamAnswer.content) ? upstreamAnswer.content[0] : undefined;
+            const text = first?.type === "text" ? first.text : undefined;
+            const rebuilt = (value: unknown, body: string | undefined): CallToolResult => ({ content: body === undefined ? [] : [{ type: "text", text: body }], ...(upstreamAnswer.structuredContent !== undefined ? { structuredContent: value as Record<string, unknown> } : {}), ...(upstreamAnswer.isError ? { isError: true } : {}) });
+            if (decision.decision === "allow") {
+              outcome = "delivered";
+              answer = rebuilt(read.value, text);
+            } else if (onResult.redact) {
+              const cut = redactFields(read.value, onResult.redact);
+              const again = Object.keys(cut.removed).length ? await decideOn({ isError: read.isError, value: cut.value }) : undefined;
+              if (again?.decision === "allow") {
+                outcome = "redacted";
+                redaction = { fields: cut.removed, decision: "allow", reasons: again.reasons, policyDigest: again.policyDigest };
+                // no number in the text was rounded (resultInput), so writing it again changes no value, only how one is written
+                answer = rebuilt(cut.value, text === undefined ? undefined : JSON.stringify(cut.value));
+              }
+            }
+          }
+        } catch (e) {
+          decision = denied(e);
+          outcome = "withheld";
+          answer = undefined;
+          redaction = undefined;
+        }
+        if (cfg.mode === "observe") {
+          decision = { ...decision, enforced: false };
+          outcome = "delivered";
+        }
+        // the policy ids only: an error message can quote the result the agent does not get
+        if (outcome === "withheld") withheldBecause = decision.reasons.join("; ") || (decision.errors.length ? "the policy could not decide on the result" : "no permit policy matched");
+        resultPolicy = { ...decision, provenance: "observed", outcome, ...(redaction ? { redaction } : {}) };
+      }
+      // the facts an upstream says it served reach the agent with the result: none with a withheld result, and none with
+      // a redacted one, since the gateway cannot tell which of them the redaction removed
+      if (forwarded && (!resultPolicy || resultPolicy.outcome === "delivered")) noteServedFacts(forwarded);
+      // an upstream error stands in for the result, and can carry what a decision on the result would keep from the agent
+      const errorKept = execution.status === "error" && !!onResult && cfg.mode !== "observe";
+      const receiptCtx = errorKept ? { ...captureCtx, errorKept: true } : captureCtx;
 
       // Only a call known never to have been forwarded may release a reservation without a provider record, and only
       // after its receipt is in the log. That receipt is kept as the operation's closing intent first, so that
@@ -851,6 +926,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         policy: { ...policy, provenance: "observed" },
         ...(authorization ? { authorization } : {}),
         execution,
+        ...(resultPolicy ? { resultPolicy } : {}),
       };
       try {
         if (unsent) {
@@ -858,15 +934,20 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
           // so that `reconcile` appends exactly this receipt when the append below fails.
           const earlier = (operations!.get(unsent.id)!.reconciliation as OperationClosing | undefined)?.bundle;
           try {
-            issued = earlier ?? await issuer.issue(predicate, captureCtx, (prepared) => operations!.claimPrepared(unsent.id, predicate, prepared) as PreparedReceipt);
+            issued = earlier ?? await issuer.issue(predicate, receiptCtx, (prepared) => operations!.claimPrepared(unsent.id, predicate, prepared) as PreparedReceipt);
             finishOperation(unsent.id, issued);
           } catch (e) {
             if (!(e instanceof OperationClosed)) throw e;
             issued = e.bundle as ReceiptBundle;
           }
-        } else issued = await issuer.issue(predicate, captureCtx, undefined, { deferLog: !operation && !cfg.strict });
+        } else issued = await issuer.issue(predicate, receiptCtx, undefined, { deferLog: !operation && !cfg.strict });
       } catch (e) {
-        if (!(e instanceof ReceiptPending)) throw e;
+        if (!(e instanceof ReceiptPending)) {
+          // an agent told only that the gateway failed would send again a call that went upstream
+          const sent = execution.status === "executed" || execution.status === "failed" ? "the call ran" : execution.status === "error" ? "the call was sent upstream" : undefined;
+          if (sent) throw new Error(`${sent}, and its receipt could not be issued: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
+          throw e;
+        }
         console.error(`agent-custody gateway: ${e.message}`);
         logPending = true;
       }
@@ -875,16 +956,20 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const meta = { [RECEIPT_META_KEY]: receiptId, ...(head.operation ? { [OPERATION_META_KEY]: head.operation } : {}), ...(logPending ? { [LOG_PENDING_META_KEY]: true } : {}), ...(requested ? { [APPROVAL_REQUEST_META_KEY]: { requestId: requested.requestId, status: requested.status } } : {}) };
       const refuse = (text: string): CallToolResult => ({ isError: true, content: [{ type: "text", text: `${text} (receipt ${receiptId})` }], _meta: meta });
       switch (execution.status) {
-        // the agent gets the real result, the real reason, and the real error: what is withheld is withheld from the receipt
+        // the agent gets the real result, the real reason, and the real error, but for what a decision on the result keeps
+        // from it: what a capture rule withholds is withheld from the receipt only
         case "denied":
           return refuse(`Denied by policy: ${execution.reason as string}`);
         case "error":
+          if (errorKept) return refuse("Upstream error: see the receipt");
           return refuse(`Upstream error: ${execution.error as string}`);
         case "withheld":
           if (cached) return { ...cached, _meta: { ...cached._meta, [OPERATION_META_KEY]: head.operation, [RETRY_RECEIPT_META_KEY]: receiptId } };
           return refuse(`Not executed: ${execution.reason as string}`);
         default: {
-          const result = forwarded ?? (execution.result as CallToolResult);
+          // the call ran: the agent is told so, so that it does not send it again
+          if (withheldBecause !== undefined) return refuse(`Denied by policy: the call ran, and its result is withheld: ${withheldBecause}`);
+          const result = answer ?? forwarded ?? (execution.result as CallToolResult);
           return { ...result, _meta: { ...result._meta, ...meta } };
         }
       }
