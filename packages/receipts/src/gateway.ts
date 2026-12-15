@@ -14,7 +14,8 @@ import { digestOf, dsseVerifiers, dsseVerify, loadPrivateKey, loadPublicKey, typ
 import { delegationValidAt, grantChainDigests, verifyDelegation, type Delegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
 import { createRateTracker, RATE_BURST_MS, RATE_MINUTE_MS } from "./door-core.ts";
-import { APPROVAL_META_KEY, DEFAULT_APPROVAL_LIFETIME_SECONDS, consumeApproval, verifyApproval, verifyApprovalStatement } from "./approval.ts";
+import { APPROVAL_META_KEY, DEFAULT_APPROVAL_LIFETIME_SECONDS, approvalActionDigest, consumeApproval, verifyApproval, verifyApprovalStatement, type IdpApprovalRecord } from "./approval.ts";
+import { approverIsCaller, createIdpClient, verifyIdpApproval, type IdpKey } from "./approval-idp.ts";
 import { APPROVAL_REQUEST_META_KEY, pickupApproval, type ApprovalPickup } from "./approval-requests.ts";
 import { createIssuer, ReceiptPending, type FlushResult, type PreparedReceipt } from "./issue.ts";
 import { refusedLines } from "./receipt-pending.ts";
@@ -226,6 +227,12 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
   const trusted = cfg.trustedPrincipalKeys.map(loadPublicKey);
   const approvalKeys = cfg.approvals?.trustedKeys.map(loadPublicKey) ?? [];
   const approvalRule = (tool: string) => cfg.approvals?.tools.find((rule) => rule.tool === tool) ?? cfg.approvals?.tools.find((rule) => rule.tool === "*");
+  // A call held for an approver is let go when the host closes.
+  const closing = new AbortController();
+  const idpSettings = cfg.approvals?.idp;
+  const idpSecret = idpSettings ? process.env[idpSettings.clientSecretEnv] : undefined;
+  if (idpSettings && !idpSecret) throw new Error(`approvals.idp: environment variable ${idpSettings.clientSecretEnv} is not set`);
+  const idpClient = idpSettings && idpSecret ? createIdpClient(idpSettings, idpSecret, { signal: closing.signal }) : undefined;
   // The policy file, Cedar or Rego, re-read whenever the file changes, like the revocation list. A Rego file is compiled
   // with the opa binary each time it changes, and a compile failure is refused like a Cedar file that does not parse.
   // A call is evaluated under the policy in force when it starts, and its receipt names that policy's digest. A changed
@@ -614,11 +621,27 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       const rate = rates && !problem && inScope ? admit(chainAgents[0]!, tool) : undefined;
       const rule = approvalRule(tool);
       const approvalBinding = { principal: delegation.principal, agent: delegation.agent, tool, args, ...(rule?.fields ? { fields: rule.fields } : {}) };
+      // Under an approval through the IdP, only the IdP's answer to the gateway's own request counts.
+      if (rule?.idp) approvalEnvelope = undefined;
       // Human in the loop: a protected call without an approval either takes the envelope an approver signed for
       // this exact call, or leaves a request for one. The envelope is then checked below like one sent in `_meta`.
       let requested: Exclude<ApprovalPickup, { envelope: unknown }> | undefined;
-      // Only for a call the grant allows: nobody is asked to approve a call that would be refused regardless.
-      if (rule && cfg.approvals?.requests && approvalEnvelope === undefined && !delegated && !problem && inScope && !rate?.over.length) {
+      // Only for a call the grant and the rate limits allow: nobody is asked to approve a call that would be refused regardless.
+      const askable = !delegated && !problem && inScope && !rate?.over.length;
+      // Through the IdP, the call is held while the configured approver is asked, once the grant and the policy allow it.
+      let idp: { record?: IdpApprovalRecord; keys: IdpKey[]; problem?: string } | undefined;
+      const idpRule = rule?.idp;
+      const askIdp = idpRule && idpClient && idpSettings && askable ? async () => {
+        try {
+          const record: IdpApprovalRecord = { attestedBy: "idp-key", issuer: idpSettings.issuer, clientId: idpSettings.clientId, approver: idpRule.approver, ...(idpRule.subject !== undefined ? { subject: idpRule.subject } : {}), binding: idpSettings.binding, actionDigest: approvalActionDigest(approvalBinding) };
+          // the caller is never asked to approve its own call
+          const answer = approverIsCaller(idpRule.approver, undefined, approvalBinding) ? { approved: false as const, reason: "the approver is the caller" } : await idpClient.ask(idpRule.approver, approvalBinding);
+          idp = answer.approved ? { record: { ...record, token: answer.token }, keys: answer.keys } : { record, keys: [], problem: answer.reason };
+        } catch (e) {
+          idp = { keys: [], problem: `the approver was not asked: ${e instanceof Error ? e.message : String(e)}` };
+        }
+      } : undefined;
+      if (rule && !rule.idp && cfg.approvals?.requests && approvalEnvelope === undefined && askable) {
         try {
           const maxLifetimeSeconds = cfg.approvals.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS;
           const pickup = pickupApproval(cfg.approvals.requests.dir, cfg.approvals.usedDir, approvalBinding, rule.minApprovers, receiptId, timestamp, (env) => verifyApproval(env, approvalKeys, approvalBinding, { at: timestamp, minApprovers: rule.minApprovers, maxLifetimeSeconds }));
@@ -643,11 +666,14 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
         // above it, not from the principal, so no approval can count for it.
         const checked = delegated
           ? { ok: false as const, error: "the grant is delegated, and a tool under an approval rule needs a grant that the principal signed" }
-          : verifyApproval(approvalEnvelope, approvalKeys, approvalBinding, { at, minApprovers: rule.minApprovers, maxLifetimeSeconds: cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS });
-        approval = { ...(envelope ? { envelope } : {}), requiredApprovers: rule.minApprovers, ...(rule.fields ? { fields: rule.fields } : {}), checkedAt: at, status: checked.ok ? "approved" : "denied", approverKeyids: checked.ok ? checked.approverKeyids : [], ...(!checked.ok ? { reason: envelope || delegated ? checked.error : "approval rejected: malformed or untrusted statement" } : {}), provenance: "observed" };
+          : rule.idp
+            ? idp?.problem !== undefined ? { ok: false as const, error: idp.problem } : idp ? verifyIdpApproval(idp.record, idp.keys, approvalBinding, at) : { ok: false as const, error: "the approver was not asked: the call is denied" }
+            : verifyApproval(approvalEnvelope, approvalKeys, approvalBinding, { at, minApprovers: rule.minApprovers, maxLifetimeSeconds: cfg.approvals!.maxLifetimeSeconds ?? DEFAULT_APPROVAL_LIFETIME_SECONDS });
+        approval = { ...(envelope ? { envelope } : {}), ...(idp?.record ? { idp: idp.record } : {}), requiredApprovers: rule.minApprovers, ...(rule.fields ? { fields: rule.fields } : {}), checkedAt: at, status: checked.ok ? "approved" : "denied", approverKeyids: checked.ok ? checked.approverKeyids : [], ...(!checked.ok ? { reason: envelope || delegated || rule.idp ? checked.error : "approval rejected: malformed or untrusted statement" } : {}), provenance: "observed" };
         return checked;
       };
-      const initialApproval = checkApproval(timestamp);
+      // an approval through the IdP is checked below, after the policy
+      const initialApproval = askIdp ? undefined : checkApproval(timestamp);
       const approvalProblem = !initialApproval || initialApproval.ok ? undefined
         : requested?.status === "denied" ? `an approver denied request ${requested.requestId}`
         : requested ? `approval required: request ${requested.requestId} is waiting for an approver${requested.previous ? ` (the last approval for this call ${requested.previous})` : ""}; send the same call again once it is approved`
@@ -684,7 +710,18 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       // Observe mode: the decision is recorded, never enforced. The receipt says so on every call, so a verifier can
       // tell a policy that was being tested from one that was in force.
       if (cfg.mode === "observe" && !problem && inScope && !rate?.over.length && !approvalProblem) policy = { ...policy, enforced: false };
-      const forward = policy.decision === "allow" || policy.enforced === false;
+      let forward = policy.decision === "allow" || policy.enforced === false;
+      if (askIdp) {
+        // Nobody is asked to approve a call that the policy denies. The facts and the decision are the ones from before the hold.
+        if (forward) await askIdp();
+        else idp = { keys: [], problem: "the approver was not asked: the call is denied" };
+        // a held call is checked when the approver has answered, inside the token's window
+        const checked = checkApproval(new Date().toISOString())!;
+        if (!checked.ok && forward) {
+          policy = { decision: "deny", reasons: [], errors: [`approval rejected: ${checked.error}`], policyDigest: pDigest };
+          forward = false;
+        }
+      }
 
       // Private evidence is applied by the issuer to the whole statement. What it cannot know by itself: a fact's lookup
       // arguments are copied from the call, so a fact argument may stay in clear only when its template is a constant or
@@ -1072,6 +1109,7 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
     pendingReceipts: () => issuer.pending(),
     refusedReceipts: () => issuer.refused(),
     async close() {
+      closing.abort();
       if (outboxTimer) clearInterval(outboxTimer);
       rates?.close();
       await flushing?.catch(() => {});
