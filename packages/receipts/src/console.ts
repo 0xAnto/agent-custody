@@ -17,6 +17,7 @@ import { loadPrivateKey, loadPublicKey, type Envelope, type PublicKeyRef } from 
 import { decodeDelegation, delegationValidAt, grantDigest, verifyDelegation } from "./delegation.ts";
 import { CONSOLE_CSP, CONSOLE_HTML } from "./console-page.ts";
 import { hasPermitRule, policyDigest } from "./policy.ts";
+import { checkPolicy } from "./policy-check.ts";
 import { isRegoFile } from "./policy-rego.ts";
 import type { ReceiptBundle, ReceiptPredicate, ReceiptStatement } from "./receipt.ts";
 import { revokeGrant } from "./revocation.ts";
@@ -56,8 +57,14 @@ class HttpError extends Error {
 }
 
 /** The console edits Cedar files. A Rego file is edited where it lives, an OPA server's policy in its bundles, and an AuthZEN service's where the service keeps it. */
-function cedarPolicyFile(cfg: GatewayConfig): string {
+/** A gateway that asks an AuthZEN service has no local policy to read, check, or save. */
+function noAuthzen(cfg: GatewayConfig): GatewayConfig {
   if (cfg.authzen) throw new HttpError(409, `this gateway asks the AuthZEN service at ${cfg.authzen.url} for its decisions; edit the policy in that service`);
+  return cfg;
+}
+
+function cedarPolicyFile(cfg: GatewayConfig): string {
+  noAuthzen(cfg);
   if (!cfg.policyFile) throw new HttpError(409, `this gateway asks the OPA server at ${cfg.opa?.url} for its decisions; edit the policy in the server's bundles`);
   if (isRegoFile(cfg.policyFile)) throw new HttpError(409, `${basename(cfg.policyFile)} is a Rego policy; the console edits Cedar policies only, so edit it in place and the gateway compiles it on its next call`);
   return cfg.policyFile;
@@ -327,9 +334,10 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
 
     "POST /api/policy/validate": async (req) => {
       const text = String(object(await readBody(req)).text ?? "");
+      const cfg = noAuthzen(loadConfig(options.configFile));
       const r = cedar.checkParsePolicySet({ staticPolicies: text });
       const errors = r.type === "success" ? [] : r.errors.map((e) => e.message);
-      return { ok: r.type === "success", errors, digest: policyDigest(text), issues: r.type === "success" ? policyIssues(text) : [] };
+      return { ok: r.type === "success", errors, digest: policyDigest(text), issues: r.type === "success" ? policyIssues(text) : [], check: r.type === "success" ? checkPolicy(text, cfg) : [] };
     },
 
     "POST /api/policy/simulate": async (req) => {
@@ -377,7 +385,8 @@ export async function serveConsole(options: ConsoleOptions): Promise<RunningCons
       const text = String(body.text ?? "");
       const parsed = cedar.checkParsePolicySet({ staticPolicies: text });
       if (parsed.type !== "success") throw new HttpError(400, `the policy does not parse: ${parsed.errors.map((e) => e.message).join("; ")}`);
-      const issues = policyIssues(text);
+      const flagged = checkPolicy(text, loadConfig(options.configFile)).filter((f) => f.level !== "ok").map((f) => `${f.check}: ${f.message}`);
+      const issues = [...policyIssues(text), ...flagged];
       if (issues.length && body.confirm !== true) throw new HttpError(400, `confirm before saving: ${issues.join(" ")}`);
       // from reading the digest to the rename, nothing else may save: two tabs that loaded the same digest would otherwise both pass the
       // check, the later rename would win, and the history of the lost edit would not even be the version it replaced

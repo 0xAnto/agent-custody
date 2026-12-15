@@ -14,7 +14,7 @@ import { serveConsole, type RunningConsole } from "../src/console.ts";
 import { CONSOLE_CSP, CONSOLE_HTML, CONSOLE_SCRIPT } from "../src/console-page.ts";
 import { grantDigest } from "../src/delegation.ts";
 import { startAuthzen } from "../scripts/fake-authzen.ts";
-import { buildFixture } from "../scripts/fixture.ts";
+import { buildFixture, POLICY } from "../scripts/fixture.ts";
 
 const TOKEN = "console-test-token";
 let fx: ReturnType<typeof buildFixture>;
@@ -166,6 +166,44 @@ describe("the console", () => {
     await call("/api/policy", { method: "PUT", body: { text: cur.body.text, expectDigest: ok.body.digest } });
   });
 
+  it("checks a draft against the configured tools before it saves it: the report comes back with the validation, and a draft it flags is saved only when the operator confirms it", async () => {
+    const other = buildFixture(join(mkdtempSync(join(tmpdir(), "console-check-")), "fx"));
+    const cfg = JSON.parse(readFileSync(other.configFile, "utf8"));
+    const object = (properties: Record<string, string>) => ({ type: "object", properties: Object.fromEntries(Object.entries(properties).map(([k, type]) => [k, { type }])), required: Object.keys(properties) });
+    cfg.upstream = { rest: { baseUrl: "https://api.example.com", tools: [
+      { name: "customer.lookup", method: "GET", path: "/customers/{customer_id}", inputSchema: object({ customer_id: "string" }) },
+      { name: "stripe.refund", method: "POST", path: "/refunds", inputSchema: object({ customer_id: "string", amount: "integer" }) },
+    ] } };
+    cfg.precommit = ["stripe.refund"];
+    writeFileSync(other.configFile, JSON.stringify(cfg));
+    const c = await serveConsole({ configFile: other.configFile, token: TOKEN, port: 0, log: () => {} });
+    try {
+      const send = async (path: string, method = "GET", body?: unknown) => {
+        const r = await fetch(new URL(path, c.url), { method, headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        return { status: r.status, body: (await r.json()) as any };
+      };
+      const reported = async (text: string) => (await send("/api/policy/validate", "POST", { text })).body.check.filter((f: { level: string }) => f.level !== "ok");
+      expect(await reported(POLICY)).toEqual([]);
+      expect(await reported(POLICY.replace("context.args.amount", "context.args.amonut"))).toEqual([{ level: "error", check: "validation", message: expect.stringContaining("did you mean `amount`?") }]);
+      const anyAmount = 'permit(principal, action == Action::"customer.lookup", resource);\npermit(principal, action == Action::"stripe.refund", resource);\n';
+      const v = await send("/api/policy/validate", "POST", { text: anyAmount });
+      // the console's earlier questions do not catch it, because the permit names its tool
+      expect(v.body.issues).toEqual([]);
+      expect(v.body.check.filter((f: { level: string }) => f.level !== "ok")).toEqual([{ level: "warn", check: "precommit", message: expect.stringContaining("permits stripe.refund (precommit) with no condition") }]);
+      const cur = await send("/api/policy");
+      const refused = await send("/api/policy", "PUT", { text: anyAmount, expectDigest: cur.body.digest });
+      expect(refused.status).toBe(400);
+      expect(refused.body.error).toContain("confirm before saving: precommit: policy1 (line 2) permits stripe.refund (precommit)");
+      expect(readFileSync(join(other.dir, "policy.cedar"), "utf8")).toBe(cur.body.text);
+      const saved = await send("/api/policy", "PUT", { text: anyAmount, expectDigest: cur.body.digest, confirm: true });
+      expect(saved.status).toBe(200);
+      const entry = (await send("/api/audit")).body.entries[0];
+      expect([entry.action, entry.confirmed.join(" ")]).toEqual(["policy.save", expect.stringContaining("permits stripe.refund (precommit) with no condition")]);
+    } finally {
+      await c.close();
+    }
+  });
+
   it("inspects a grant, revokes it, and the gateway then refuses it", async () => {
     const grantText = readFileSync(join(fx.dir, "grant.json"), "utf8");
     const seen = await call("/api/grants/inspect", { method: "POST", body: { grant: grantText } });
@@ -292,7 +330,9 @@ describe("the console, under the review's cases", () => {
       };
       const read = await send("GET", "/api/policy");
       const save = await send("PUT", "/api/policy", { text: "permit(principal, action, resource);", expectDigest: "", confirm: true });
-      for (const r of [read, save]) expect(r).toEqual({ status: 409, body: { error: `this gateway asks the AuthZEN service at ${svc.url} for its decisions; edit the policy in that service` } });
+      // nor is there a local policy to check a draft against
+      const check = await send("POST", "/api/policy/validate", { text: "permit(principal, action, resource);" });
+      for (const r of [read, save, check]) expect(r).toEqual({ status: 409, body: { error: `this gateway asks the AuthZEN service at ${svc.url} for its decisions; edit the policy in that service` } });
       expect(readFileSync(join(other.dir, "policy.cedar"), "utf8")).toBe(before);
       // a question to the service is a decision about a call; the console makes none
       await send("GET", "/api/overview");
@@ -388,5 +428,13 @@ describe("the console page", () => {
     // every time goes through one helper, which carries the UTC value
     expect(CONSOLE_SCRIPT.match(/h\('time'/g)).toHaveLength(1);
     expect(CONSOLE_SCRIPT.match(/toLocale/g)).toHaveLength(1);
+  });
+
+  it("shows the policy check under the editor, and asks about what it flags before it saves", () => {
+    expect(CONSOLE_SCRIPT).toContain("findings(r.check)");
+    const save = CONSOLE_SCRIPT.slice(CONSOLE_SCRIPT.indexOf("function save()"), CONSOLE_SCRIPT.indexOf("api('PUT', '/api/policy'"));
+    expect(save).toContain("v.check.filter(");
+    expect(save).toContain("var body = ['A running gateway applies it from its next call.'].concat(issues);");
+    expect(CONSOLE_SCRIPT).toContain("confirm: issues.length > 0");
   });
 });
