@@ -11,6 +11,7 @@ import { digestOf, sha256Hex, type Envelope, type KeyPair, type PublicKeyRef } f
 import { DID_KEY_PREFIX } from "./did-key.ts";
 import { decodeDelegation, delegationValidAt, grantChainDigests, verifyDelegation, type Delegation } from "./delegation.ts";
 import { parseGrantHeader, GRANT_HEADER } from "./grant-header.ts";
+import { accessTokenIssuer, bearerAccessToken, createAccessTokenVerifier, OAUTH_ID_PREFIX, scopeOf, type AccessTokenCheck, type AccessTokenRecord, type AccessTokenVerifier } from "./access-token.ts";
 import { MAX_PASSPORT_HEADER, PASSPORT_HEADER, parsePassportHeader, passportSignedBy, verifyPassport } from "./passport.ts";
 import { canonicalRegistry, compileAdmissionLists, type AdmissionLists } from "./admission.ts";
 import type { Issuer } from "./issue.ts";
@@ -41,7 +42,7 @@ export type ArrivalClass = "verified" | "claimed" | "unknown";
 /** What the door observed about one arrival. Every field is the door's own observation; none is the caller's claim about itself except `declared`, which says so. */
 export interface Arrival {
   class: ArrivalClass;
-  /** the agent named in a verified grant, else the signature agent of a verified signature, else the name the caller declared, else "unknown" */
+  /** the agent named in a verified grant, else `oauth:<client_id>` of a verified access token, else the signature agent of a verified signature, else the name the caller declared, else "unknown" */
   subject: string;
   /**
    * What became of the grant header: a trusted grant in scope for this route, one out of scope, one that did not verify,
@@ -51,6 +52,14 @@ export interface Arrival {
    */
   grant: "verified" | "out-of-scope" | "invalid" | "revoked" | "wrong-sender" | "absent";
   grantError?: string;
+  /**
+   * What became of an OAuth access token in `Authorization: Bearer` that names the configured issuer, when the door has
+   * `oauth` and no grant was presented: one in scope for this route, one out of scope, one that did not verify, or one
+   * the door could not check because the authorisation server's metadata or keys could not be read. Absent when no such
+   * token was presented; a JWT from another issuer is the origin's, and is relayed untouched.
+   */
+  token?: "verified" | "out-of-scope" | "invalid" | "unavailable";
+  tokenError?: string;
   /** What became of an RFC 9421 signature tagged `web-bot-auth`: see `SignatureCheck`. `unchecked` when the door has no `webBotAuth` config */
   signature: SignatureCheck["outcome"];
   /** the `Signature-Agent` origin, or the did:key that is the signature's keyid; checked only when `signature` is `verified` */
@@ -339,6 +348,8 @@ export interface Classified {
   arrival: Arrival;
   /** set when the arrival is verified by a grant: the grant, as presented */
   delegation?: { envelope: Envelope; grant: Delegation; principalKeyid: string; /** the agent of every grant in the chain, root first; the principal attests only the first */ chain: string[] };
+  /** set when the arrival is verified by an access token: what the door checked of it */
+  token?: AccessTokenRecord;
   /** set when a verified signature names the arrival's agent: alone, or bound to the grant that names the same agent */
   signer?: { agent: string; keyid: string };
 }
@@ -535,7 +546,7 @@ export function signedRequestOf(req: DoorRequest): SignedRequest {
  * Without `signature`, a `Signature-Input` header is recorded as `unchecked`. `revoked`, when given, says why a grant
  * that verified is revoked (from its chain's digests, leaf first), or null when it is not; a revoked grant is `claimed`.
  */
-export function classifyArrival(req: DoorRequest, trusted: PublicKeyRef[], route: string, trustProxy: boolean, at: string, signature?: SignatureCheck, revoked?: (chainDigests: string[]) => string | null, registry?: PublicKeyRef[], contentDigest?: boolean, registryUrls?: Record<string, string>): Classified {
+export function classifyArrival(req: DoorRequest, trusted: PublicKeyRef[], route: string, trustProxy: boolean, at: string, signature?: SignatureCheck, revoked?: (chainDigests: string[]) => string | null, registry?: PublicKeyRef[], contentDigest?: boolean, registryUrls?: Record<string, string>, token?: AccessTokenCheck): Classified {
   const method = (req.method ?? "GET").toUpperCase();
   const declaredRaw = req.headers[AGENT_HEADER];
   const declared = typeof declaredRaw === "string" && declaredRaw.trim() ? declaredRaw.trim().slice(0, 200) : undefined;
@@ -569,6 +580,11 @@ export function classifyArrival(req: DoorRequest, trusted: PublicKeyRef[], route
   const envelope = parseGrantHeader(req);
   const base = baseOf(didSigner && !(admitted && !envelope) ? { outcome: "invalid", error: `the request is signed by the key of ${didSigner.agent}, and no verified grant in the request names that did:key${admitted ? "" : ", nor a passport from a trusted registry"}`, ...didSigner } : sig);
   if (!envelope) {
+    // a request that presents an access token is judged by its token, as one that presents a grant is by its grant
+    if (token && !token.ok) return { arrival: { class: "claimed", subject: declared ?? "unknown", grant: "absent", token: token.outcome, tokenError: token.detail ? `${token.error}: ${token.detail}` : token.error, ...base } };
+    const client = token?.ok ? `${OAUTH_ID_PREFIX}${token.token.clientId}` : "";
+    if (token?.ok && !token.token.scopes.includes(scopeOf(route, token.token.scopePrefix ?? ""))) return { arrival: { class: "claimed", subject: client, grant: "absent", token: "out-of-scope", tokenError: `route "${route}" is not in the access token's scopes`, ...base } };
+    if (token?.ok) return { arrival: { class: "verified", subject: client, grant: "absent", token: "verified", ...base }, token: token.token };
     if (signer && (!didSigner || admitted)) return { arrival: { class: "verified", subject: signer.agent, grant: "absent", ...base }, signer };
     const claimed = !!declared || sig.outcome !== "absent" || !!passport;
     return { arrival: { class: claimed ? "claimed" : "unknown", subject: declared ?? passport?.agent ?? "unknown", grant: "absent", ...base } };
@@ -578,6 +594,7 @@ export function classifyArrival(req: DoorRequest, trusted: PublicKeyRef[], route
   const subject = declared ?? asserted ?? "unknown";
   if (!checked.ok) return { arrival: { class: "claimed", subject, grant: "invalid", grantError: checked.error, ...base } };
   const grant = checked.delegation;
+  if ([grant.principal, ...checked.chain.map((d) => d.agent)].some((id) => id.startsWith(OAUTH_ID_PREFIX))) return { arrival: { class: "claimed", subject: grant.agent, grant: "invalid", grantError: `the grant names an id that starts with ${OAUTH_ID_PREFIX}, which is kept for the clients and subjects of access tokens`, ...base } };
   const revocation = revoked?.(grantChainDigests(envelope));
   if (revocation) return { arrival: { class: "claimed", subject: grant.agent, grant: "revoked", grantError: revocation, ...base } };
   if (!delegationValidAt(grant, at)) return { arrival: { class: "claimed", subject: grant.agent, grant: "invalid", grantError: "the grant is outside its validity window", ...base } };
@@ -675,6 +692,8 @@ export interface DoorAnswer {
 export interface DoorCore {
   keyid: string;
   policyDigest(): string;
+  /** the check of an access token, with the authorisation server's metadata it keeps (`metadata()`); absent without `oauth` */
+  accessTokens: AccessTokenVerifier | undefined;
   /** false when `maxInFlight` arrivals are already being handled: answer `busy()` before the body is read. Every admitted arrival is released */
   admit(): boolean;
   release(): void;
@@ -771,6 +790,12 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
   const history = cfg.behaviour ? createHistoryTracker() : undefined;
   const fingerprints = createSeenCounter();
   const webBotAuth = cfg.webBotAuth ? createWebBotAuthVerifier(cfg.webBotAuth, f, undefined, io.nonceStore) : undefined;
+  const tokens = cfg.oauth ? createAccessTokenVerifier(cfg.oauth, f) : undefined;
+  /** a Bearer JWT that says it is from the configured issuer: the door's credential. Another issuer's token is the origin's. */
+  const ourToken = (authorization: string | undefined): string | null => {
+    const bearer = cfg.oauth ? bearerAccessToken(authorization) : null;
+    return bearer !== null && accessTokenIssuer(bearer) === cfg.oauth!.issuer ? bearer : null;
+  };
   const partner = cfg.partner ? createPartnerEngine(cfg.partner, f) : undefined;
 
   // The policy, re-read on every arrival, as the gateway does; a text that does not parse is refused and the policy in
@@ -849,7 +874,9 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     const digestField = [req.headers["content-digest"] ?? []].flat().join(", ");
     // a member that the signature covers by name must be one of the digests that the door checked
     const contentDigest = read !== null && body !== null && contentDigestMatches(digestField, body, signature?.outcome === "verified" ? signature.digestCovered : undefined);
-    const { arrival, delegation, signer } = classifyArrival(req, trusted, route, !!cfg.trustProxy, timestamp, signature, revoked, registry, contentDigest, io.registryUrls);
+    const bearer = tokens && !parseGrantHeader(req) ? ourToken(req.headers.authorization) : null;
+    const tokenCheck = bearer ? await tokens!.verify(bearer) : undefined;
+    const { arrival, delegation, signer, token } = classifyArrival(req, trusted, route, !!cfg.trustProxy, timestamp, signature, revoked, registry, contentDigest, io.registryUrls, tokenCheck);
     const admission = currentAdmission();
     // The principal attests only the first agent of a chain, so that agent's lists and rate count apply to the agents below it.
     const attested = delegation?.chain[0] ?? arrival.subject;
@@ -941,7 +968,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     // A delegated grant is decided for every agent in its chain, as the gateway does.
     let policy: PolicyDecision;
     try {
-      const context = { args: cedarArgs(args), facts: { ...Object.fromEntries(Object.entries(observed).map(([name, o]) => [name, o.value])), [ARRIVAL_FACT]: arrival, ...(verdict ? { [PARTNER_FACT]: verdict.value } : {}) }, ...(delegation ? { grant: { principal: delegation.grant.principal, scopes: delegation.grant.scopes, chain: delegation.chain } } : {}) };
+      const context = { args: cedarArgs(args), facts: { ...Object.fromEntries(Object.entries(observed).map(([name, o]) => [name, o.value])), [ARRIVAL_FACT]: arrival, ...(verdict ? { [PARTNER_FACT]: verdict.value } : {}) }, ...(delegation ? { grant: { principal: delegation.grant.principal, scopes: delegation.grant.scopes, chain: delegation.chain } } : token ? { token: { issuer: token.issuer, subject: token.subject, clientId: token.clientId, scopes: token.scopes } } : {}) };
       const agents = delegation?.chain ?? [checkedAgent ? arrival.subject : "unknown"];
       policy = chainDecision(agents, agents.map((agentId) => evaluate(policyText, { agentId, tool: route, context })));
     } catch (e) {
@@ -954,10 +981,11 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
       receiptId,
       timestamp,
       issuer: framework ? { ...issuedBy, framework } : issuedBy,
-      principal: delegation ? { id: delegation.grant.principal, keyid: delegation.principalKeyid, provenance: "attested" as const } : { id: null, provenance: "claimed" as const },
-      // a signature alone is the door's own check against a directory it fetched, which a reader of the receipt cannot repeat
-      agent: { id: arrival.subject, provenance: delegation ? "attested" as const : signer ? "observed" as const : "claimed" as const },
+      principal: delegation ? { id: delegation.grant.principal, keyid: delegation.principalKeyid, provenance: "attested" as const } : token ? { id: `${OAUTH_ID_PREFIX}${token.subject}`, provenance: "observed" as const } : { id: null, provenance: "claimed" as const },
+      // a signature alone, or an access token, is the door's own check against keys it fetched, which a reader of the receipt cannot repeat
+      agent: { id: arrival.subject, provenance: delegation ? "attested" as const : token || signer ? "observed" as const : "claimed" as const },
       ...(delegation ? { delegation: { envelope: delegation.envelope, provenance: "attested" as const } } : {}),
+      ...(token ? { token: { ...token, provenance: "observed" as const } } : {}),
       tool: { name: route, provenance: "observed" as const },
       request: { args, argsDigest: digestOf(args), provenance: "claimed" as const },
       facts,
@@ -1006,6 +1034,7 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
   return {
     keyid: issuer.keyid,
     policyDigest: () => currentPolicy().digest,
+    accessTokens: tokens,
     // Each arrival holds its body (up to maxBodyBytes) in memory until it is decided. Past maxInFlight arrivals at once,
     // the next is answered 503 before its body is read: it is not decided, passed on, or receipted.
     admit: () => (inFlight >= cfg.maxInFlight ? false : (inFlight += 1, true)),
@@ -1015,8 +1044,9 @@ export function createDoorCoreWith(cfg: DoorConfig, io: DoorIO, framework: strin
     consumed: (name, req) =>
       name === GRANT_HEADER || name === AGENT_HEADER || name === PASSPORT_HEADER || name === challengeHeader || (!!history && name === FORM_REPORT_HEADER) ||
       // a grant in Authorization is the door's credential, not the origin's, also when another header carried a grant,
-      // and in any of the Authorization lines (Node keeps only the first in `headers`; fetch joins them with ", ")
-      (name === "authorization" && (req.headersDistinct?.authorization ?? [req.headers.authorization ?? ""]).some((line) => line.split(",").some((value) => parseGrantHeader({ headers: { authorization: value.trim() } }) !== null))),
+      // and in any of the Authorization lines (Node keeps only the first in `headers`; fetch joins them with ", "); so is
+      // a Bearer JWT that names the configured issuer, verified or not
+      (name === "authorization" && (req.headersDistinct?.authorization ?? [req.headers.authorization ?? ""]).some((line) => line.split(",").some((value) => parseGrantHeader({ headers: { authorization: value.trim() } }) !== null || ourToken(value.trim()) !== null))),
     async record(d, execution) {
       try {
         await issuer.issue({

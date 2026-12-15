@@ -5,6 +5,8 @@
 // The grant is the credential: it is signed by a principal key the gateway trusts, so nothing else is needed to
 // authenticate a connection, and a grant that is expired, revoked by time, or signed by a stranger gets 403 with the
 // reason in the body. (Not 401: the MCP client transport treats 401 as an OAuth challenge and hides the body.)
+// With `oauth` in the config, a connection may present a JWT access token from that authorisation server instead,
+// and the session is the token's: its client is the agent, its subject the principal, its scopes the tools.
 // Bind to loopback or put TLS in front; the transport itself is plain HTTP.
 // Against DNS rebinding, a request to the MCP endpoint is refused before its session or its grant is looked at when it
 // carries an Origin that is not allowed or, where the Host is checked, a Host that is not one of the gateway's names.
@@ -16,9 +18,10 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { inRange } from "./addresses.ts";
-import { GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost } from "./gateway.ts";
+import { GATEWAY_VERSION, type CallParams, type Gateway, type GatewayHost, type TokenGateway } from "./gateway.ts";
 import { GRANT_HEADER, parseGrantHeader } from "./grant-header.ts";
 import { normalizeAuthority } from "./web-bot-auth.ts";
+import { bearerAccessToken, OAUTH_ID_PREFIX } from "./access-token.ts";
 
 export { GRANT_HEADER, grantHeader, parseGrantHeader } from "./grant-header.ts";
 
@@ -51,14 +54,17 @@ export interface RunningHttpGateway {
 }
 
 interface Session {
-  gateway: Gateway;
+  gateway: Gateway | TokenGateway;
   transport: StreamableHTTPServerTransport;
   server: Server;
   since: string;
   lastSeen: number;
 }
 
-/** Serves a gateway host as an MCP server over Streamable HTTP, a session per grant. */
+/** whom a session acts for, and the tools it may call: from its grant, or from its access token */
+const authority = (g: Gateway | TokenGateway) => (g.kind === "token" ? { principal: `${OAUTH_ID_PREFIX}${g.token.subject}`, scopes: g.token.scopes } : { principal: g.delegation.principal, scopes: g.delegation.scopes });
+
+/** Serves a gateway host as an MCP server over Streamable HTTP, a session per grant or access token. */
 export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Promise<RunningHttpGateway> {
   const bind = opts.host ?? "127.0.0.1";
   const path = opts.path ?? "/mcp";
@@ -101,18 +107,22 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
 
   const openSession = async (req: IncomingMessage, res: ServerResponse, body: unknown): Promise<void> => {
     const envelope = parseGrantHeader(req);
-    if (!envelope) return rpcError(res, 403, `a grant is required: send the delegation envelope as base64url in Authorization: Bearer or ${GRANT_HEADER}`);
-    let gateway: Gateway;
+    const token = envelope || !host.oauth ? null : bearerAccessToken(req.headers.authorization);
+    if (!envelope && !token) return rpcError(res, 403, `a grant is required: send the delegation envelope as base64url in Authorization: Bearer or ${GRANT_HEADER}${host.oauth ? `, or an access token from ${host.oauth.issuer} in Authorization: Bearer` : ""}`);
+    let gateway: Gateway | TokenGateway;
     try {
-      gateway = host.open(envelope);
+      gateway = envelope ? host.open(envelope) : await host.openToken(token!);
     } catch (e) {
+      // the answer says what was refused; why an authorisation server could not be used goes to the operator's log only
+      if (e instanceof Error && typeof e.cause === "string") log(`agent-custody gateway: ${e.message}: ${e.cause}`);
       return rpcError(res, 403, e instanceof Error ? e.message : String(e));
     }
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (id) => {
         sessions.set(id, { gateway, transport, server, since: new Date().toISOString(), lastSeen: Date.now() });
-        log(`agent-custody gateway: session ${id.slice(0, 8)} opened for agent=${gateway.agentId} principal=${gateway.delegation.principal} scopes=[${gateway.delegation.scopes.join(", ")}]`);
+        const { principal, scopes } = authority(gateway);
+        log(`agent-custody gateway: session ${id.slice(0, 8)} opened for agent=${gateway.agentId} principal=${principal} scopes=[${scopes.join(", ")}]${gateway.kind === "token" ? ` by an access token from ${gateway.token.issuer}` : ""}`);
       },
       onsessionclosed: (id) => void closeSession(id, "closed by the client"),
     });
@@ -137,10 +147,10 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
       const existing = typeof sid === "string" ? sessions.get(sid) : undefined;
       if (existing) {
         // the grant is checked again on every request of a session; an expired or revoked one ends the session here
-        const problem = existing.gateway.grantProblem();
+        const problem = existing.gateway.problem();
         if (problem) {
           await closeSession(sid as string, `grant ${problem}`);
-          return rpcError(res, 403, `the grant for this session ${problem}; initialize again with a current grant`);
+          return rpcError(res, 403, existing.gateway.kind === "token" ? `the access token for this session ${problem}; initialize again with a current token` : `the grant for this session ${problem}; initialize again with a current grant`);
         }
         existing.lastSeen = Date.now();
         const body = req.method === "POST" ? await readBody(req) : undefined;
@@ -170,7 +180,7 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
     for (const [id, s] of sessions) {
       if (s.lastSeen < cutoff) void closeSession(id, "idle");
       else {
-        const problem = s.gateway.grantProblem();
+        const problem = s.gateway.problem();
         if (problem) void closeSession(id, `grant ${problem}`);
       }
     }
@@ -187,7 +197,7 @@ export async function serveHttp(host: GatewayHost, opts: HttpGatewayOptions): Pr
   }
   return {
     url: `http://${bind}:${port}${path}`,
-    sessions: () => [...sessions.entries()].map(([id, s]) => ({ id, agent: s.gateway.agentId, principal: s.gateway.delegation.principal, since: s.since })),
+    sessions: () => [...sessions.entries()].map(([id, s]) => ({ id, agent: s.gateway.agentId, principal: authority(s.gateway).principal, since: s.since })),
     async close() {
       clearInterval(reaper);
       for (const id of [...sessions.keys()]) await closeSession(id, "server closing");

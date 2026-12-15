@@ -168,6 +168,49 @@ In the Docker image that is `/config/keys/principal.pub`, mounted read-only; on 
 
 `agent-custody init` in the Docker image writes a *demo* principal key under `/config/demo` so that you can try the gateway in a minute. Delete that directory before production, and make the real key where grants are issued.
 
+## An OAuth access token instead of a grant
+
+An agent that holds an OAuth access token from your authorisation server can present it when it connects, in place of a grant. Name the server in `oauth`:
+
+```json
+"oauth": {
+  "issuer": "https://auth.example.com",
+  "audience": "https://tools.example.com/mcp",
+  "algorithms": ["RS256"],
+  "scopePrefix": "tools:"
+}
+```
+
+The agent sends the token as `Authorization: Bearer <token>`. Grants still work beside it, and a gateway without `oauth` accepts grants only. When one request carries both a grant and a token, the grant is the session's authority and the token is not checked. [The door](door.md#an-oauth-access-token) takes the same block.
+
+**The profile.** The gateway accepts JWT access tokens as RFC 9068 defines them (JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens, October 2021). That is the profile this release follows, as of 14 December 2026. It finds the server's keys through the server's RFC 8414 metadata at `/.well-known/oauth-authorization-server`, or else through OpenID discovery at `/.well-known/openid-configuration`. The metadata must name the configured issuer exactly.
+
+| key | default | meaning |
+| --- | --- | --- |
+| `issuer` | required | the authorisation server's issuer identifier: an https URL, or http to a loopback address. A token must carry it as `iss`. |
+| `audience` | required | this gateway's resource identifier. A token's `aud` must include it. |
+| `algorithms` | `["RS256"]` | the signing algorithms accepted, from RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, and EdDSA. `none` and the HMAC algorithms are never accepted. |
+| `clockSkewSeconds` | `60` | the allowance for a difference between clocks on `exp`, `nbf`, and `iat`; at most 300. |
+| `timeoutMs` | `3000` | how long one read of the metadata or the keys may take. |
+| `cacheSeconds` | `300` | how long the metadata and the keys are kept; at most 3600. A token signed by a key that is not in the kept set makes the gateway read them again, at most once every 30 seconds. |
+| `scopePrefix` | `""` | the start of a scope that names a tool. With `tools:`, the scope `tools:customer.lookup` names the tool `customer.lookup`, and a scope without the prefix, such as `openid`, names none. We recommend `tools:`: without a prefix, every scope is read as a tool name, so a scope that your server issues for another purpose names a tool that happens to share its name. |
+
+**What is checked.** The token is signed by a key from the server's key set, with an algorithm that `algorithms` allows. Its `typ` is `at+jwt`. Its `iss` is `issuer`, its `aud` includes `audience`, `exp` has not passed, `nbf` (when present) has, and `iat` is not in the future, each with `clockSkewSeconds` allowed. It names a `sub` and a `client_id`. Its `scope` names the tools the session may call, as a grant's scopes do, through `scopePrefix`; a token with no `scope` names none. The session ends at the token's `exp` plus `clockSkewSeconds`: the next request answers 403, and the agent connects again with a new token. Approvals work as they do under a grant.
+
+**The keys.** The gateway uses a key from the key set only when its type, curve, and `alg` fit the token's algorithm, and its `kid` matches the token's when the token names one. An RSA key must be at least 2048 bits, with a public exponent of at least 65537. The metadata's `jwks_uri` must be https, unless the issuer is itself on a loopback address. A read of the metadata or the keys that answers with a redirect, takes longer than `timeoutMs`, or is larger than 256 KiB is refused.
+
+**It fails closed.** When the metadata or the keys cannot be read in time, are malformed, or name another issuer, the token is refused, and no session opens. The answer says only that the authorisation server cannot be used; the gateway's log says why. Keys already read stay in use until `cacheSeconds` has passed, also when a read for a new key fails. A token never appears in a receipt, a log line, or an error.
+
+**Token identities.** A token's agent is `oauth:` and its `client_id`, and its principal is `oauth:` and its `sub`: a token for the client `support-agent` and the user `user_456` acts as the agent `oauth:support-agent` for the principal `oauth:user_456`. Names that start with `oauth:` are kept for tokens, and a grant that names one is refused. So a token whose `client_id` is the name of a grant's agent gets none of that agent's permits or approvals. A Cedar policy names a token's client as `Agent::"oauth:<client_id>"`, and reads the token's own values in `context.token` ([policies](policies.md#how-a-tool-call-becomes-a-cedar-request)). An approval for a token's call names the agent `oauth:<client_id>` and the principal `oauth:<sub>`.
+
+**What the receipt says.** The principal and the agent are the `oauth:` names above, both labelled `observed`. The `token` record names the issuer, the subject, the client, the scopes as the token has them, the scope prefix when there is one, the audience, the time the token was issued, its window, its `jti` when it has one, the clock skew allowed, and the id of the key that signed the token. It does not hold the token. The authorisation server's signature attests the subject, but a reader of the receipt cannot check that signature again without the token, so the receipt reports what the gateway checked. No principal key signed anything.
+
+**The subject is in clear.** The token's `sub` is in the receipt, in the principal and in the `token` record, and a [capture rule](usage.md#private-evidence) never withholds it, since the checks need it. It is also in the gateway's log line for each session it opens. If your authorisation server can issue a pairwise `sub`, one that differs for each client, prefer it: the receipts then hold no identifier that is the same at other services.
+
+**Upstreams see the authority.** On each call of a token session, the gateway sets `_meta["agent-custody/authority"]` to `"token"` beside the agent and the receipt id. The memory server of `@agent-custody/state` then records the session's writes as claimed, and refuses `memory.confirm` and any supersede or retract of an attested fact from it, since no principal key signed for it.
+
+**Not supported.** Encrypted tokens (JWE). Opaque tokens and token introspection (RFC 7662). Revoking a token before it expires: the gateway admits a token until its `exp`, and `revokedGrants` does not apply to it. Sender-constrained tokens (DPoP, RFC 9449; mutual TLS, RFC 8705): a token is a bearer credential, and anyone who holds it is its client until it expires. Token exchange (RFC 8693) and the `act` and `may_act` claims. The HMAC algorithms. Scopes given in `scp`, or in any form but the space-separated `scope` string. A replay check on `jti`. Tokens through the A2A server and the stdio gateway, which take grants only. The gateway config still needs `trustedPrincipalKeys`, even when every agent presents a token.
+
 ## In the Docker image
 
 The same `gateway.json` works in the [gateway image](https://github.com/svayatta/agent-custody/blob/main/deploy/gateway/README.md), with these rules:
@@ -254,5 +297,6 @@ With **`--connect`** it also starts the upstreams, which is where an unreachable
 | `allowedHosts: list at least one Host, or leave allowedHosts out` | an empty list | name the hosts that clients use, or remove the key |
 | `403 the origin … may not use this gateway` (a browser client's connection) | the client sends an `Origin` that `allowedOrigins` does not list. A browser extension, a VS Code webview, or a page opened from a file sends one that cannot be listed | add the origin to `allowedOrigins`, and restart |
 | `403 the Host … is not a name of this gateway` (a connection) | on a loopback bind, the `Host` is not a loopback name at the gateway's port; or `allowedHosts` does not list it | add the name that clients use to `allowedHosts`, and restart. Behind a proxy, you can instead have the proxy send the gateway's own address |
+| `403 access token rejected: …` (an agent's connection) | the token is expired, for another audience or issuer, signed with an algorithm `algorithms` does not allow, or the authorisation server's metadata or keys could not be read (`the authorisation server … cannot be used`; the gateway's log says why) | have the agent get a new token, check `oauth`, and check that the server answers at its metadata URL |
 
 The gateway image runs the static check every time it starts and does not start on an error (`GATEWAY_CHECK=advisory` prints the findings and starts anyway; `off` skips it), and the command exits 1 on an error, so it can gate a deploy. Run `agent-custody check --connect` first: it reports most of these together, instead of one at a time.
