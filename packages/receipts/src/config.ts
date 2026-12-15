@@ -114,15 +114,31 @@ const RestToolSchema = strict({
 });
 export type RestToolConfig = z.infer<typeof RestToolSchema>;
 
+/** RFC 8693 token exchange at the token endpoint of the `oauth` issuer: the caller's access token for one whose audience is the upstream, asked for by the gateway as an OAuth client */
+const TokenExchangeSchema = strict({
+  /** the upstream's identifier at the authorisation server: the exchanged token's audience */
+  audience: z.string().min(1),
+  /** the scope to ask for, space-separated; absent leaves it to the authorisation server */
+  scope: z.string().min(1).optional(),
+  /** the gateway's client id at the authorisation server */
+  clientId: z.string().min(1),
+  /** the environment variable holding the gateway's client secret, sent with HTTP Basic; a missing variable fails at startup */
+  clientSecretEnv: z.string().min(1),
+  /** one exchange's budget. Default 3000 */
+  timeoutMs: z.number().int().positive().default(3_000),
+});
+
 /** A plain HTTP API as an upstream: no MCP server needed. Secrets come from the environment through headerEnv, never from the file or the agent. */
 const RestUpstreamSchema = strict({
   baseUrl: z.string().url(),
   headers: z.record(z.string(), z.string()).optional(),
   /** header name to environment variable, e.g. { "authorization": "STRIPE_BEARER" }; a missing variable fails at startup */
   headerEnv: z.record(z.string(), z.string().min(1)).optional(),
+  /** a credential for each caller in place of the gateway's own: the caller's access token, exchanged for one whose audience is this API, in Authorization. Only a session opened with an access token has one; any other call is not sent */
+  credential: strict({ exchange: TokenExchangeSchema }).optional(),
   timeoutMs: z.number().int().positive().default(30_000),
   tools: z.array(RestToolSchema).min(1),
-});
+}).refine((r) => !r.credential || ![...Object.keys(r.headers ?? {}), ...Object.keys(r.headerEnv ?? {})].some((h) => h.toLowerCase() === "authorization"), { message: "with credential, the exchanged token goes in Authorization: headers and headerEnv cannot set it" });
 export type RestUpstreamConfig = z.infer<typeof RestUpstreamSchema>;
 
 /** Another agent, reached over the A2A protocol, as an upstream. Its agent card is fetched at startup; the gateway offers `<prefix>.send`, which delegates a task to it, `<prefix>.card`, a read of the card for use as a fact, and one tool for each other A2A method. */
@@ -431,7 +447,8 @@ export const GatewayConfigSchema = strict({
     for (const fact of c.facts) if (c.resultPolicy && Object.hasOwn(c.resultPolicy, fact.tool)) ctx.addIssue({ code: "custom", path: ["resultPolicy", fact.tool], message: `fact "${fact.name}" looks up ${fact.tool}: its answers reach receipts as a fact, which no decision on the result sees; use a capture rule to keep them out of receipts` });
   })
   // the IdP's token carries the action's digest unsalted, which would confirm a guess of withheld arguments
-  .refine((c) => !(c.approvals?.tools ?? []).some((t) => t.idp && (t.tool === "*" ? Object.values(c.capture ?? {}).some(privateRule) : privateRule(ownRule(c.capture, t.tool)) || privateRule(ownRule(c.capture, "*")))), { message: "a tool under an approval through the IdP takes no capture rule that withholds: the IdP's token carries the action's digest", path: ["approvals"] });
+  .refine((c) => !(c.approvals?.tools ?? []).some((t) => t.idp && (t.tool === "*" ? Object.values(c.capture ?? {}).some(privateRule) : privateRule(ownRule(c.capture, t.tool)) || privateRule(ownRule(c.capture, "*")))), { message: "a tool under an approval through the IdP takes no capture rule that withholds: the IdP's token carries the action's digest", path: ["approvals"] })
+  .refine((c) => !!c.oauth || ![c.upstream, ...(c.upstreams ?? [])].some((u) => !!u && "rest" in u && !!u.rest.credential), { message: "an upstream's credential.exchange needs oauth: the caller's access token is exchanged at that issuer's token endpoint" });
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>;
 export type FactConfig = z.infer<typeof FactSchema>;
 
