@@ -27,7 +27,7 @@ import { RestRequestRefused, restUpstream, type RestUpstreamClient, type Upstrea
 import { createTokenExchange, sessionCredentials, tokenEndpointOf, type CredentialRecord, type TokenExchange } from "./token-exchange.ts";
 import { a2aUpstream } from "./a2a.ts";
 import { captureKeyFrom, effectiveRule } from "./capture.ts";
-import { chainDecision, evaluate, hasPermitRule, policyDigest, policyParseErrors, redactFields, resultInput, type PolicyDecision } from "./policy.ts";
+import { chainDecision, couldAllow, evaluate, hasPermitRule, policyDigest, policyParseErrors, redactFields, resultInput, type PolicyDecision } from "./policy.ts";
 import { compileRego, evaluateRego, isRegoFile, type RegoPolicy } from "./policy-rego.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
 import { createAuthzenPolicy } from "./authzen.ts";
@@ -81,7 +81,7 @@ export interface Gateway {
   problem(at?: string): string | null;
   /** the same as `problem` */
   grantProblem(at?: string): string | null;
-  /** the tools in the session's scopes; throws, as a call refuses, when its grant or token is not in force (`problem`) */
+  /** the tools in the session's scopes, less those that a Cedar policy in enforce mode denies for every call (`couldAllow`); throws, as a call refuses, when its grant or token is not in force (`problem`) */
   listTools(): Promise<Tool[]>;
   handleCall(params: CallParams): Promise<CallToolResult>;
   close(): Promise<void>;
@@ -1184,7 +1184,12 @@ export async function createGatewayHost(cfg: GatewayConfig, options: GatewayOpti
       async listTools() {
         const problem = grantProblem();
         if (problem) throw new Error(`${a.name} ${problem}`);
-        return advertised.filter((t) => a.scopes.includes(t.name));
+        const inScope = advertised.filter((t) => a.scopes.includes(t.name));
+        // Rego, an OPA server, and an AuthZEN service cannot decide with the arguments unknown, and observe mode forwards what the policy denies.
+        if (rego || opaServer || authzen || cfg.mode === "observe") return inScope;
+        const { text } = currentPolicy();
+        const unknownKeys = rates ? ["args", "facts", "rate"] : ["args", "facts"];
+        return inScope.filter((t) => chainAgents.every((agentId) => couldAllow(text, { agentId, tool: t.name, context: a.context }, unknownKeys)));
       },
       handleCall,
       async close() {
