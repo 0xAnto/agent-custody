@@ -1,6 +1,6 @@
 # Writing policies
 
-Policies are written in [Cedar](https://www.cedarpolicy.com/), the language AWS uses for AgentCore and Verified Permissions, or in [Rego](https://www.openpolicyagent.org/docs/policy-language), the language of Open Policy Agent. There is no home-grown policy language here. Cedar is the default and most of this page uses it; [Rego](#rego) has its own section, including the choice between a Rego file the gateway compiles and an OPA server you already run. Every example on this page is executed against the real evaluator in the test suite.
+Policies are written in [Cedar](https://www.cedarpolicy.com/), the language AWS uses for AgentCore and Verified Permissions, or in [Rego](https://www.openpolicyagent.org/docs/policy-language), the language of Open Policy Agent. There is no home-grown policy language here. Cedar is the default and most of this page uses it; [Rego](#rego) has its own section, including the choice between a Rego file the gateway compiles and an OPA server you already run. A gateway can also ask [an AuthZEN decision service](#an-authzen-decision-service) that holds your rules. Every example on this page is executed against the real evaluator in the test suite.
 
 ## How a tool call becomes a Cedar request
 
@@ -266,6 +266,56 @@ const d = evaluateRego(policy!, policyDigest(text), { agentId: "support-agent", 
 
 `agent-custody policy simulate --policy proposed.rego ...` replays recorded receipts against a Rego policy, including receipts a Cedar policy decided, so a move from Cedar to Rego can be checked against history before it is enforced. `agent-custody check` compiles a `.rego` file, or queries the OPA server once. An SDK issuer reads a `.rego` `policyFile` the same way. The console's policy editor, the deny report, and `init claude-code` work with Cedar only for now.
 
+## An AuthZEN decision service
+
+When your rules already live in a decision service, such as PingOne Authorize or any service that implements the [OpenID AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0.html), the gateway can ask that service instead of reading a policy file. The rules stay where they are. Set `authzen` in place of `policyFile`:
+
+```json
+"authzen": {
+  "url": "https://pdp.example.com/access/v1/evaluation",
+  "tokenEnv": "AUTHZEN_TOKEN",
+  "timeoutMs": 2000,
+  "keyFile": "keys/authzen.pub"
+}
+```
+
+`url` is the service's access evaluation endpoint itself. `tokenEnv` names an environment variable that holds a bearer token, and the gateway sends it as `Authorization: Bearer`. `timeoutMs` (default 2000) bounds the whole exchange, the answer included. `keyFile` is optional: the service's public key, for a service that signs its answers (below). The endpoint must be `https`, or `http` on a loopback address, since each request carries the call's arguments and the token. The URL is written into every receipt, so the gateway refuses one with a user name, a password, or a query string: give a credential with `tokenEnv`.
+
+**The request.** For each agent that the call names, the gateway posts one access evaluation request. With a delegated grant, it asks about each agent in the chain in turn, as it does with Cedar.
+
+```json
+{
+  "subject": { "type": "agent", "id": "support-agent", "properties": { "principal": "user_456" } },
+  "action": { "name": "stripe.refund" },
+  "resource": { "type": "tool", "id": "stripe.refund" },
+  "context": { "args": { "customer_id": "cust_123", "amount": 5000 }, "facts": { "customer": { "verified": true } }, "grant": { "principal": "user_456", "scopes": ["customer.lookup", "stripe.refund"], "chain": ["support-agent"] } }
+}
+```
+
+The context is the one a Cedar policy reads: the call's arguments, the facts the gateway fetched itself, the grant, and, with [`rateLimits`](usage.md#rate-limits), the call counts as `rate`. The body is canonical JSON (keys sorted, no spaces), and the `X-Request-ID` header carries the receipt id.
+
+**What leaves the gateway.** The service receives the arguments, the facts, and the grant in clear, in every request. A [capture rule](../../../site/reference/gateway.md#private-evidence) hides values in the receipt, not from the service: under `"args": { "mode": "digest" }` the service still reads each argument. The service's answer goes into the receipt as it came, including any free text in its `context`, so under the default capture rule, which keeps everything in clear, anyone who can read a receipt can read the answer.
+
+**The answer.** The gateway allows the call only when the service answers 200 with a JSON object whose `decision` is `true`. Anything else is a deny: an error status, a timeout, a redirect (never followed), an answer larger than 64 KiB or nested more than 32 levels deep, one that is not JSON, a `decision` that is not a boolean, or a `context` that is not an object. The gateway keeps members that the API does not define, because the API asks a client to ignore them rather than refuse them.
+
+**What the receipt records.** `policy.authzen` holds `url`, `requestDigest` (the sha256 of the request body as sent), and `answer` (the service's answer without its `signature`; absent when the gateway accepted no answer). `policy.reasons` is `["authzen"]` when the service answered. When it did not, `reasons` is empty and `errors` says why. `policy.policyDigest` is the sha256 of the endpoint URL: the rules live in the service, so the receipt cannot pin their text, and the digest names the service that decided. Under any private capture rule, `policy.authzen` is withheld whole. The answer is the service's own text and may repeat a value from the call, and the request digest is over the arguments. With a delegated grant, the gateway asks about every agent of the chain under the same `X-Request-ID`, and the receipt records one exchange: the last agent's when the call is allowed, or else that of the first agent the service refused or did not answer. The others are not recorded.
+
+**A signed answer.** With `keyFile` set, the gateway counts only an answer that the service signed for this call, and the decision is `attested` instead of `observed`. The service adds a member `signature` to its answer: a DSSE envelope in the upstream attestation format (payload type `application/vnd.agent-custody.upstream+json`, Ed25519), as [a signed upstream result](verification.md#attested-execution) and the door's partner verdict use. Its payload is `{ receiptId, tool, contentDigest }`. `receiptId` is the `X-Request-ID` the service was sent, `tool` is `action.name`, and `contentDigest` is the digest of `{ request: <sha256 of the body received>, answer: <the answer without signature> }`. `signAuthzenAnswer` from `@agent-custody/receipts` makes one. An unsigned answer is a deny, and so is a signature under another key or one made for another call or another answer. The receipt carries the envelope as `policy.authzen.attestation`. A reader checks it again with `verify --policy-key <the service's public key>`, the `policy signature (policy key)` check. An upstream key does not count here: it checks only a result that an upstream signed. Without a policy key, an attested decision fails the check; it does not pass unchecked. The console checks these receipts with the key that `authzen.keyFile` names.
+
+**What the check binds.** The signature covers `requestDigest`, so the verifier does not take that digest from the receipt on trust. It rebuilds the request from the call that the receipt records: the agent and the grant's principal as the subject, the tool as the action and the resource, and as the context the receipt's arguments, the value of each fact, the grant's principal, scopes, and chain, and the counts in `rate` when the receipt has them. The check passes only when the digest of that request is `requestDigest` and the signature holds. A receipt re-signed with other arguments, facts, or grant under the same receipt id fails it. With a delegated grant, the request of an allow is the last agent's, and the request of a deny may be any agent's. When a capture rule withholds the arguments, a fact, or the grant, and they are neither disclosed nor opened with the capture key, the verifier cannot rebuild the request. It then reports `policy signature not checked`, as it does for a withheld fact value, and does not pass the signature check.
+
+**Commands that take no policy key.** `verify` and `policy simulate` take the service's key with `--policy-key`, and the console reads it from `authzen.keyFile`. These commands verify receipts but take no policy key: `export`, `completeness`, and the GitHub Action, which runs `verify --markdown` with no upstream or policy key; and in the state package, `review` with the case files it writes, `explain`, and `pack --verify`. They report an attested decision as failing `policy signature (policy key)`, so the receipt counts as not verified, and `export` refuses it. Most of them already report an attested door partner fact the same way, since they take no upstream key. `review` and its case files take `--upstream-key`, but an upstream key does not count for a decision. Check these receipts with `agent-custody verify --policy-key`. Under a private capture rule, where `policy.authzen` is withheld, the commands report `policy signature not checked` instead.
+
+**Not asked at start.** The gateway does not probe the service when it starts, because a question to the service is a decision about a call. A call the service does not answer is denied. `agent-custody check` checks the URL, the key file, and the token variable, and does not ask the service either.
+
+**No decision on the result.** A gateway with `authzen` refuses [`resultPolicy`](#deciding-on-the-result) at start. The service is asked about the call, and the gateway does not ask it about the result, so no policy would be there to decide the second time. Decide on results with a policy file or an OPA server.
+
+**What a receipt can prove.** As with an OPA server, the receipt records what the service said, not the rules behind it. An observed decision is the gateway's account of the answer. An attested decision is the service's own statement, bound to the receipt, the tool, and the request. A reader who holds the service's logs can match `requestDigest` to the request that the service received.
+
+**What a chain's receipt cannot show.** For an allowed call under a delegation chain, the receipt evidences only the last agent's exchange. The earlier agents' answers are not in it. A gateway that set aside an earlier agent's refusal and recorded the last agent's allow would still pass `policy signature (policy key)`. Only the service's own records of the requests under the receipt's `X-Request-ID` would show the refusal. With a service that gives the same answer to the same request, this is the one way left for a gateway to set aside the service's refusal without the receipt showing it. A service whose answer to the same request can change could also be asked again until it allows, and the receipt would not show that either.
+
+**Simulation.** `policy simulate` cannot replay a decision that the service made. The service's rules are not in the receipt, and asking the service again would be a new decision, not a replay. The command never asks the service. It replays those receipts against a proposed Cedar or Rego file, with the recorded decisions as the baseline, so a move from the service to a local file can be checked against history. Give it the service's key with `--policy-key` when the decisions are attested. The console's policy editor edits Cedar files, so it does not apply to a gateway that asks a service.
+
 ## Saying why a rule denies
 
 Put a `@reason("...")` annotation before a `forbid` rule. The Claude Code hook shows the text to the agent and to the person who reads the session, and `agent-custody report` prints it before the rule.
@@ -321,7 +371,7 @@ agent-custody policy simulate --policy proposed.cedar --receipts receipts \
   --out simulation.json
 ```
 
-For SDK receipts, use the application's public key as `--issuer-key`; no principal key is needed. Add `--log-key keys/log.pub` when another key signed the log's tree heads. Add `--approval-key keys/approver.pub` when the history holds calls that a human approved: `verify` needs those keys for a forwarded call that carries an approval, and the command fails without them. Each key flag may be repeated when the history spans several keys. The directory is read in filename order, without recursion, one bundle at a time, so it never holds the tool results of the whole history in memory. A malformed or unverifiable bundle, or invalid Cedar syntax in the proposed policy, fails the command.
+For SDK receipts, use the application's public key as `--issuer-key`; no principal key is needed. Add `--log-key keys/log.pub` when another key signed the log's tree heads. Add `--approval-key keys/approver.pub` when the history holds calls that a human approved: `verify` needs those keys for a forwarded call that carries an approval, and the command fails without them. Add `--policy-key keys/authzen.pub` when [an AuthZEN service](#an-authzen-decision-service) signed the decisions: `verify` needs it for an attested decision, and the command fails without it. The command never asks the service, so it replays such a call against the proposed policy, with the service's recorded decision as the baseline. Each key flag may be repeated when the history spans several keys. The directory is read in filename order, without recursion, one bundle at a time, so it never holds the tool results of the whole history in memory. A malformed or unverifiable bundle, or invalid Cedar syntax in the proposed policy, fails the command.
 
 A gateway that dies after it forwards a `precommit` call leaves `<id>.authorization.json` and no `<id>.json`. The command verifies each such file as an authorization statement (the issuer key, the tree head, and the inclusion proof) and lists the call under `skipped`, so the report is `INCOMPLETE`. An authorization that does not verify fails the command. An authorization that sits beside its receipt is not read twice.
 
@@ -385,7 +435,7 @@ Two more rules apply to a delegated grant at the gateway:
 
 ## Deciding on the result
 
-A decision before the call cannot know what the upstream will answer: a customer lookup that returns an email the agent must not see, or an export with a field it may not hold. For a tool named in the gateway's [`resultPolicy`](../../../site/reference/gateway.md#a-decision-on-the-result), the same policy decides a second time, after the upstream answers and before the agent gets the answer, with the answer in `context.result`: `isError`, and `value`, the answer's one text item parsed as JSON when it parses, or its structured content. On a deny the agent gets an error; with `redact`, it gets the answer without the named fields, when the policy allows what is left.
+A decision before the call cannot know what the upstream will answer: a customer lookup that returns an email the agent must not see, or an export with a field it may not hold. For a tool named in the gateway's [`resultPolicy`](../../../site/reference/gateway.md#a-decision-on-the-result), the same policy decides a second time, after the upstream answers and before the agent gets the answer, with the answer in `context.result`: `isError`, and `value`, the answer's one text item parsed as JSON when it parses, or its structured content. On a deny the agent gets an error; with `redact`, it gets the answer without the named fields, when the policy allows what is left. The policy is a Cedar or Rego file or an OPA server; a gateway that asks an [AuthZEN service](#an-authzen-decision-service) refuses `resultPolicy`.
 
 ```cedar
 permit(principal, action == Action::"customer.lookup", resource);

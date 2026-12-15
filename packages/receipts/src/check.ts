@@ -14,6 +14,7 @@ import { delegationValidAt, verifyDelegation } from "./delegation.ts";
 import { DID_KEY_PREFIX } from "./did-key.ts";
 import { hasPermitRule } from "./policy.ts";
 import { compileRego, isRegoFile } from "./policy-rego.ts";
+import { authzenUrlProblem } from "./authzen.ts";
 import { createOpaServerPolicy } from "./opa-server.ts";
 import { createGatewayHost } from "./gateway.ts";
 
@@ -356,6 +357,18 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
     } catch (e) {
       add("error", "policy", e instanceof Error ? e.message : String(e));
     }
+  } else if (cfg.authzen) {
+    // not asked: a question to the service is a decision about a call
+    const problem = authzenUrlProblem(cfg.authzen.url);
+    add(problem ? "error" : "ok", "policy", problem ? `authzen: ${problem}` : `the AuthZEN service at ${cfg.authzen.url} decides each call; check does not ask it`);
+    if (cfg.authzen.keyFile) {
+      try {
+        loadPublicKey(cfg.authzen.keyFile);
+        add("ok", "policy", `the AuthZEN service's key at ${cfg.authzen.keyFile} loads; only an answer it signed counts`);
+      } catch (e) {
+        add("error", "policy", `${cfg.authzen.keyFile}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
   } else if (!cfg.policyFile || !existsSync(cfg.policyFile)) {
     add("error", "policy", `${cfg.policyFile} does not exist`);
   } else if (isRegoFile(cfg.policyFile)) {
@@ -385,6 +398,7 @@ export async function checkConfig(configPath: string, options: CheckOptions = {}
   if (cfg.captureKeyEnv) envNames.push(["capture", cfg.captureKeyEnv]);
   if (cfg.opa?.tokenEnv) envNames.push(["opa", cfg.opa.tokenEnv]);
   if (cfg.approvals?.idp) envNames.push(["approvals.idp", cfg.approvals.idp.clientSecretEnv]);
+  if (cfg.authzen?.tokenEnv) envNames.push(["authzen", cfg.authzen.tokenEnv]);
   const skipEnvironment = options.environment === "skip";
   const missing = skipEnvironment ? [] : envNames.filter(([, v]) => !process.env[v]);
   for (const [who, v] of missing) add("error", "environment", `${who}: the variable ${v} is not set here, and a gateway does not start without it`);
