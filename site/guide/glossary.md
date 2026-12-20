@@ -41,6 +41,7 @@ One name for each thing. The site, the docs, the dashboard, and the CLI use thes
 | **Observe mode** | The policy decides and the decision is recorded, but nothing is blocked. Use it until the policy is right. |
 | **Policy digest** | The SHA-256 of the policy file, written into every receipt, so a verifier knows which policy decided. |
 | **Tool pins** | The tool definitions that a person reviewed. With them, the gateway does not offer a tool that a server added or changed since ([tool checks](/receipts/tool-checks)). |
+| **Stop** | An operator's order that the gateway refuse every call of one agent, or of every agent, until it is lifted ([stop an agent](/receipts/stop-an-agent)). |
 | **Principal** | The person or organisation an agent acts for, and whose key signs its grant. |
 
 ## The log

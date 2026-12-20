@@ -115,6 +115,7 @@ export default withMermaid(
             { text: "Content checks", link: "/receipts/content-checks" },
             { text: "Tested builds", link: "/receipts/tested-builds" },
             { text: "Tool checks", link: "/receipts/tool-checks" },
+            { text: "Stop an agent", link: "/receipts/stop-an-agent" },
             { text: "Deployment", link: "/guide/deployment" },
             { text: "Verifying receipts on a pull request", link: "/receipts/github-action" },
           ] },

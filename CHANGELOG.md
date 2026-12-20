@@ -4,6 +4,12 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+- **Gateway: stop an agent, or every agent, with one command** (#554). `agent-custody revoke` ends one grant. An agent can hold several, and one with an OAuth access token has none, so an operator could not stop it.
+  - `agent-custody stop --agent <id> --reason <text>` refuses the agent's next call and every one after it, whatever grants and access tokens it holds, and the calls of the agents it delegated to. `--all` stops every agent, `stop --list` shows the stops in force, and `resume` lifts one. The console's Grants tab has the same actions.
+  - It needs nothing in the config and no restart, and it holds in observe mode. A call that is under way is withheld if it has not been forwarded yet.
+  - Each refused call has a receipt that names the stop by its id. When the agent was stopped, from where, and why are in `stopped-agents.jsonl` in the receipts directory. If that file is damaged, the gateway refuses every call.
+  - **What it does not do:** end the agent's process, undo a call already sent, or stop a call that does not go through this gateway. The receipt format does not change.
+  - Docs: `packages/receipts/docs/stop-an-agent.md`; tutorial 78.
 - **Gateway: the tool definitions that MCP servers and A2A agents send are scanned, and can be pinned** (#553). A description goes into the model's context, so a server could put instructions there, or change it after a person reviewed it, and nobody was told.
   - **The scan is always on and refuses nothing.** When the gateway starts, it warns about instructions aimed at the model, invisible characters, names that pass for a tool of another upstream, and a description that names another upstream's tool. A warning gives the kind and the place, never the text. An operator may see new lines on stderr after the upgrade; no tool is taken away.
   - **The pins are off until `toolPins` names a file.** `agent-custody tools list` shows each definition and what was found in it, and `agent-custody tools pin` writes the reviewed ones. A tool that is new or changed is then not offered, and a call to it is denied with a receipt, in observe mode too. A fact lookup that uses such a tool fails, so the policy denies the call that needs it. With a missing or damaged pin file the gateway does not start.

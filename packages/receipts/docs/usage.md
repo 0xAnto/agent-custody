@@ -271,6 +271,15 @@ agent-custody tools pin --config gateway.json
 
 From then on, a tool that is new or changed is not offered, and a call to it is denied. [tool-checks.md](tool-checks.md) has the steps, the kinds of finding, and the limits.
 
+## Stop an agent
+
+```bash
+agent-custody stop --config gateway.json --agent support-agent --reason "repeated refunds to one account"
+agent-custody resume --config gateway.json --agent support-agent --reason "the refunds were a test"
+```
+
+The gateway refuses the agent's next call, whatever grants and access tokens it holds, with a receipt that names the stop. `--all` stops every agent. It needs nothing in the config. [stop-an-agent.md](stop-an-agent.md) has what it reaches and what it does not.
+
 ## Private evidence
 
 A receipt carries the call as it happened: the arguments, the result, and the facts the policy decided on. Some of that a reviewer has no business seeing: the note on a refund with the caller's phone number, the customer record the policy read, the provider's full answer. `capture` in the config says, per tool, what the receipt file carries of each part:
