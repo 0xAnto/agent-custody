@@ -4,6 +4,8 @@ All three packages, `@agent-custody/receipts`, `@agent-custody/state`, and `agen
 
 ## Unreleased
 
+## 0.21.0 — 2026-12-20
+
 - **Gateway: stop an agent, or every agent, with one command** (#554). `agent-custody revoke` ends one grant. An agent can hold several, and one with an OAuth access token has none, so an operator could not stop it.
   - `agent-custody stop --agent <id> --reason <text>` refuses the agent's next call and every one after it, whatever grants and access tokens it holds, and the calls of the agents it delegated to. `--all` stops every agent, `stop --list` shows the stops in force, and `resume` lifts one. The console's Grants tab has the same actions.
   - It needs nothing in the config and no restart, and it holds in observe mode. A call that is under way is withheld if it has not been forwarded yet.
